@@ -15,7 +15,7 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 app = FastAPI()
 sessions = {}
-SLACK = 0.05  # small grace on top of gap_timeout_ms
+SLACK = 1.0  # seconds on top of gap_timeout_ms, for slow networks (a late copy comes >= 4 s after)
 
 
 class Session:

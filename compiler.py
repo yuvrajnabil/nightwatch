@@ -68,7 +68,7 @@ CONVENTIONS
 - Plain words for an enum become its exact value: "elderly customers" -> segment ELDERLY; "aged 60 or more" -> age_band eq "60+"; "sent by RTGS" -> rail RTGS.
 - "A transfer to a payee never paid before" is the single leaf counterparty.is_new eq true: do NOT add an event.type leaf. Add an event.type leaf only when the rule states an event type as its own condition.
 - Encode every part of the condition and nothing else. Ignore the outcome (approve/hold/decline, reason, freeze, further rules).
-- Use ONLY keywords below. The kind of event, the shared key (account/customer/card/device/payee), the window in minutes and whether the current event is included must ALL fit. If the text mentions something no keyword fits (a risk score, a window that is not listed), use fact "undefined.<short_name>" with the op and value said. Never substitute a similar keyword.
+- Use ONLY keywords below. The kind of event, the shared key (account/customer/card/device/payee), the window in minutes and whether the current event is included must ALL fit. If the text mentions something no keyword fits (a risk score, a window that is not listed), use fact "undefined.<short_name>" with the op and value said. Some keywords differ ONLY in whether the current event counts (f.payers_60m excludes it, f.senders_to_cp_60m includes it; f.out_sum_30m excludes it, f.out_sum_30m_inc includes it): "not counting this one"/"earlier" = excludes, "counting/including this one" = includes. Never substitute a similar keyword; but check the list twice before using undefined, most rules are fully defined. "The account/customer has sent/made N or more outgoing payments in the W minutes before" is f.out_count_Wm whenever that is listed.
 
 KEYWORDS
 """
@@ -83,10 +83,10 @@ def system_prompt(texts):
 
 
 EX_Q = """RULE 1: If it's a transfer to a payee they have never paid before, and either the amount is 50000 Taka or more or the merchant's category is one of these: "GROCERY", then decline it as an account takeover, and don't check any further rules.
-RULE 2: Hold it as card testing and keep checking the rest, if it is not the case that both the customer's risk score is more than 7 and the number of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the same account in the 12 minutes before this one is less than 3."""
+RULE 2: Hold it as card testing and keep checking the rest, if it is not the case that all of these are true: the customer's risk score is more than 7, the number of outgoing payments (transfers, MFS cash-outs, card payments or bill payments) from the same account in the 10 minutes before this one is less than 3 and the number of failed logins of the customer in the 35 minutes before this event is more than 4."""
 EX_A = {"1": {"all": [{"fact": "counterparty.is_new", "op": "eq", "value": True},
                       {"any": [{"fact": "event.amount", "op": "gte", "value": 50000}, {"fact": "event.merchant.category", "op": "in", "value": ["GROCERY"]}]}]},
-        "2": {"not": {"all": [{"fact": "undefined.risk_score", "op": "gt", "value": 7}, {"fact": "undefined.out_count_12m", "op": "lt", "value": 3}]}}}
+        "2": {"not": {"all": [{"fact": "undefined.risk_score", "op": "gt", "value": 7}, {"fact": "f.out_count_10m", "op": "lt", "value": 3}, {"fact": "undefined.failed_logins_35m", "op": "gt", "value": 4}]}}}
 
 
 class CompileError(Exception):
@@ -125,6 +125,18 @@ def outcome(text):
 def nums(s): return {int(x) for x in re.findall(r"(?<![\w.])-?\d+", s)}
 
 
+TWINS = {"f.payers_60m": "f.senders_to_cp_60m", "f.out_sum_30m": "f.out_sum_30m_inc"}
+TWINS.update({v: k for k, v in TWINS.items()})
+
+
+def counts_current(text):
+    """True: current event included; False: excluded; None: not said clearly."""
+    p = plain(text)
+    no = re.search(r"\b(not|without|excluding|never|isn't|doesn't|except)\b[^.;]{0,20}(count|includ|this (one|event|transfer|payment)|current)", p) is not None
+    yes = re.search(r"(?<!not )(?<!without )\b(includ\w*|counting|plus|together with)( \w+)? (this|the current)\b|\b(this|current) (one|event|transfer|payment) (too|included|as well|also)", p) is not None
+    return None if no == yes else yes
+
+
 def verify(c, text):
     """Raise CompileError if impossible; return soft warnings."""
     used, warn, in_text = set(), [], nums(text)
@@ -160,9 +172,16 @@ def verify(c, text):
             if feat.win not in in_text:
                 raise CompileError(f"{f} has a {feat.win}-minute window but the text does not say {feat.win}")
         if f.startswith("undefined."):
+            if "f." + f[10:] in FEATURES or f[10:] in KNOWN:
+                raise CompileError(f"{f}: the table does define this; use its keyword")
+            near = [k for k, x in FEATURES.items() if x.win in in_text]
+            if near:  # no feature has this window -> surely undefined, no need to ask twice
+                warn.append(f"{f}: look again whether one of these fits: {', '.join(near)}")
             used.update(int(x) for x in re.findall(r"\d+", f))
         if f in ("f.dev_big_60m", "f.small_card_10m"):
             used.add(10000 if f == "f.dev_big_60m" else 100)
+        if f in TWINS and counts_current(text) is not None and feat.inc != counts_current(text):
+            warn.append(f"{f} {'INCLUDES' if feat.inc else 'does NOT include'} the current event, but the text seems to say otherwise: use {TWINS[f]} if so")
         v = c.get("value")
         if op in ("in", "not_in", "contains_any") and not isinstance(v, list):
             raise CompileError(f"{op} needs a list")
@@ -228,9 +247,19 @@ async def ask(p, messages):
         raise Busy(f"HTTP {r.status_code} from {p['model']}: {r.text[:300]}")
     s = re.sub(r"<think>.*?</think>", "", r.json()["choices"][0]["message"].get("content") or "", flags=re.S)
     try:
-        return json.loads(s[s.index("{"):s.rindex("}") + 1])
+        return json.JSONDecoder().raw_decode(s[s.index("{"):])[0]
     except ValueError as x:
         raise CompileError(f"{p['model']} did not return JSON: {s[:200]!r}") from x
+
+
+def shape(c):
+    """Comparable form: order inside all/any does not matter."""
+    for k in ("all", "any"):
+        if k in c:
+            return k + str(sorted(shape(x) for x in c[k]))
+    if "not" in c:
+        return "not" + shape(c["not"])
+    return json.dumps([c["fact"], c["op"], c.get("value")], ensure_ascii=False)
 
 
 async def llm_conditions(texts):
@@ -261,14 +290,20 @@ async def llm_conditions(texts):
                 c.setdefault("value", None)
             try:
                 warn = verify(c, t)
+                try:  # independent second opinion, when the strict hand-written parser can read it
+                    if shape(rule_based_condition(t)) != shape(c):
+                        warn = warn + ["check every keyword, operator, number and the and/or grouping again"]
+                except CompileError:
+                    pass
             except Exception as x:
                 hints[t] = str(x)
-                log.warning("rejected (%s): %s", p["model"], x)
+                log.warning("rejected (%s): %s | %s", p["model"], x, json.dumps(c, ensure_ascii=False)[:400])
                 continue
             if not warn or soft.get(t) == c:
                 good[t] = c
             else:
-                soft.setdefault(t, c)
+                soft[t] = c
+                log.warning("unsure (%s): %s | %s", p["model"], warn, json.dumps(c, ensure_ascii=False)[:400])
                 hints[t] = "; ".join(warn)
     return {**soft, **good}
 
@@ -339,7 +374,7 @@ def rule_based_condition(text):
         return f"\x00{len(quotes) - 1}\x00"
     s = re.sub(r'"([^"]*)"', mask, text).replace("’", "'").lower()
     s = re.sub(r"\([^)]*\)", "", s)
-    if "not the case" in s or "missing" in s or "undefined" in s:
+    if re.search(r"includ|count(ing|ed)", s) or "not the case" in s or "missing" in s or "undefined" in s:
         raise CompileError("too complex for the fallback parser")
     m = re.match(r"^(?:if|when|whenever) (.*?),? (?:then )?(?:decline|hold|approve) it\b", s) or \
         re.search(r"\b(?:if|when|whenever) (.*?)(?:\. |\.$|$)", s)

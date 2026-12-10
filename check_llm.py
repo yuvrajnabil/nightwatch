@@ -17,6 +17,10 @@ CASES = [
  ("If the customer failed to log in 2 or more times in the 35 minutes before this event.", "UNDEFINED"),
  ("If the customer's last password reset method is missing or null, and the account's balance that could still be spent just before this is less than 500 Taka.", A({"fact":"f.last_reset_method","op":"is_missing"},L("account.balance","lt",500))),
 ]
+N0 = [r for d in json.load(open("Night_Watch_Night_0.json"))["deliveries"] for r in (d["event"].get("rules") or d["event"].get("config", {}).get("rules") or {}).get("rules", [])]
+ATO2 = A(L("f.mins_since_sim_swap","lte",60), L("counterparty.is_new","eq",True), O(L("event.amount","gte",50000), L("f.out_count_10m","gte",1)))
+ATO3 = A(L("f.failed_logins_45m","gte",2), L("f.mins_since_sim_swap","lte",60))
+CASES = [(r["text"], ATO2 if r["id"] == "R-ATO-02" else ATO3) for r in N0] + [(q + T, w) for q, w in CASES]
 def canon(c):
     if not isinstance(c, dict): return c
     if "fact" in c: return (c["fact"], c["op"], None if c["op"] == "is_missing" else json.dumps(c.get("value"), ensure_ascii=False))
@@ -27,10 +31,10 @@ async def main():
     good = 0
     for i in range(0, len(CASES), 3):
         part = CASES[i:i + 3]; t = time.time()
-        res = await C.llm_conditions([q + T for q, _ in part])
+        res = await C.llm_conditions([q for q, _ in part])
         print(f"--- {time.time() - t:.1f}s")
         for q, want in part:
-            got = res.get(q + T)
+            got = res.get(q)
             ok = got is not None and (str(got.get("fact", "")).startswith("undefined.") if want == "UNDEFINED" else canon(got) == canon(want))
             good += ok
             print("OK  " if ok else "DIFF", q[:90])
